@@ -1,0 +1,6 @@
+{
+  "name": "MH Cricket Umpire Simulator",
+  "description": "A playable 3D mobile cricket umpire simulator set in a detailed procedural cricket stadium with third-person controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
