@@ -1,17 +1,29 @@
 {
   "clips": {
     "dot": [],
-    "runs_1": [],
-    "runs_2": [],
-    "runs_3": [],
-    "four": [],
-    "six": ["/assets/aistudio/ai_denoise_audio_1128_1811_8f7c9653.mp3"],
-    "wicket": [],
+    "runs_1": ["/assets/aistudio/1_run_audio_2ab20a8b.mp3"],
+    "runs_2": ["/assets/aistudio/2_runs_audio_9be51e10.mp3"],
+    "runs_3": ["/assets/aistudio/3_runs_audio_0a03bf4e.mp3"],
+    "four": ["/assets/aistudio/Four_audio_5d802c4d.mp3"],
+    "six": [
+      "/assets/aistudio/Six_audio_9dde2aa6.mp3",
+      "/assets/aistudio/ai_denoise_audio_1128_1811_8f7c9653.mp3"
+    ],
     "appeal": [],
+    "lbw_appeal": ["/assets/aistudio/LBW_appeal_audio_642a1240.mp3"],
+    "inside_edge": ["/assets/aistudio/Inside_edge_audio_4802bd8b.mp3"],
+    "wicket": ["/assets/aistudio/Wicket_audio_843eb6b8.mp3"],
+    "out": ["/assets/aistudio/Wicket_audio_843eb6b8.mp3"],
+    "not_out": [],
+    "lbw": ["/assets/aistudio/Wicket_audio_843eb6b8.mp3"],
+    "catch": ["/assets/aistudio/Wicket_audio_843eb6b8.mp3"],
+    "caught_behind": ["/assets/aistudio/Caught_behind_audio_628aca18.mp3"],
+    "run_out": ["/assets/aistudio/Wicket_audio_843eb6b8.mp3"],
+    "stumping": ["/assets/aistudio/Stumping_audio_f421bc7b.mp3"],
+    "over_complete": [],
     "wide": [],
-    "no_ball": [],
+    "no_ball": ["/assets/aistudio/No_ball_audio_3c51abbe.mp3"],
     "bye": [],
-    "leg_bye": [],
-    "not_out": []
+    "leg_bye": []
   }
 }

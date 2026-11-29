@@ -8,13 +8,22 @@ export type CommentaryEventType =
   | 'runs_3'
   | 'four'
   | 'six'
-  | 'wicket'
   | 'appeal'
+  | 'lbw_appeal'
+  | 'inside_edge'
+  | 'wicket'
+  | 'out'
+  | 'not_out'
+  | 'lbw'
+  | 'catch'
+  | 'caught_behind'
+  | 'run_out'
+  | 'stumping'
+  | 'over_complete'
   | 'wide'
   | 'no_ball'
   | 'bye'
-  | 'leg_bye'
-  | 'not_out';
+  | 'leg_bye';
 
 export interface CommentaryContext {
   strikerName?: string;
@@ -28,46 +37,57 @@ interface CommentaryManifest {
   clips?: Partial<Record<CommentaryEventType, string[]>>;
 }
 
-const EVENT_VARIANT_COUNTS: Record<CommentaryEventType, number> = {
-  dot: 3,
-  runs_1: 3,
-  runs_2: 2,
-  runs_3: 2,
-  four: 3,
-  six: 3,
-  wicket: 3,
-  appeal: 2,
-  wide: 2,
-  no_ball: 2,
-  bye: 2,
-  leg_bye: 2,
-  not_out: 2,
+const IMPORTANT_EVENTS = new Set<CommentaryEventType>([
+  'four',
+  'six',
+  'wicket',
+  'out',
+  'appeal',
+  'lbw_appeal',
+  'not_out',
+  'lbw',
+  'catch',
+  'caught_behind',
+  'run_out',
+  'stumping',
+  'over_complete',
+]);
+
+const DEFAULT_ORIGINAL_CLIPS: Partial<Record<CommentaryEventType, string[]>> = {
+  runs_1: ['/assets/aistudio/1_run_audio_2ab20a8b.mp3'],
+  runs_2: ['/assets/aistudio/2_runs_audio_9be51e10.mp3'],
+  runs_3: ['/assets/aistudio/3_runs_audio_0a03bf4e.mp3'],
+  four: ['/assets/aistudio/Four_audio_5d802c4d.mp3'],
+  six: [
+    '/assets/aistudio/Six_audio_9dde2aa6.mp3',
+    '/assets/aistudio/ai_denoise_audio_1128_1811_8f7c9653.mp3',
+  ],
+  lbw_appeal: ['/assets/aistudio/LBW_appeal_audio_642a1240.mp3'],
+  inside_edge: ['/assets/aistudio/Inside_edge_audio_4802bd8b.mp3'],
+  wicket: ['/assets/aistudio/Wicket_audio_843eb6b8.mp3'],
+  out: ['/assets/aistudio/Wicket_audio_843eb6b8.mp3'],
+  lbw: ['/assets/aistudio/Wicket_audio_843eb6b8.mp3'],
+  catch: ['/assets/aistudio/Wicket_audio_843eb6b8.mp3'],
+  caught_behind: ['/assets/aistudio/Caught_behind_audio_628aca18.mp3'],
+  run_out: ['/assets/aistudio/Wicket_audio_843eb6b8.mp3'],
+  stumping: ['/assets/aistudio/Stumping_audio_f421bc7b.mp3'],
+  no_ball: ['/assets/aistudio/No_ball_audio_3c51abbe.mp3'],
 };
 
-const WARMUP_EVENT_ORDER: CommentaryEventType[] = [
-  'four',
-  'dot',
-  'runs_1',
-  'wicket',
-  'six',
-  'appeal',
-  'not_out',
-  'wide',
-  'no_ball',
-  'runs_2',
-  'runs_3',
-  'bye',
-  'leg_bye',
-];
+const IMPORTANT_PAUSE_AFTER_END_MS = 650;
+const SHORT_PAUSE_AFTER_END_MS = 380;
+const IMPORTANT_FALLBACK_TIMEOUT_MS = 13_500;
+const SHORT_DELIVERY_SYNC_CAP_MS = 5_200;
 
-const CLIENT_AI_PACE_MS = 22_500;
+function nowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
 
 /**
  * Audio-Only English Cricket Commentary Manager.
- * Priority 1: Genuine human-recorded English commentator audio files from /audio/commentary/manifest.json.
- * Priority 2: Server-side Gemini broadcast voice audio (/api/commentary/audio) ONLY when real recordings are unavailable,
- * strictly paced under the 3 RPM free-tier limit with local Blob + server disk caching.
- * Zero on-screen commentary text, subtitles, or synthetic browser SpeechSynthesis.
+ * Uses original human-recorded audio files only (no AI-generated voices or TTS).
+ * Tracks actual HTMLAudioElement `ended` / `error` events with safe fallback timers
+ * so deliveries wait cleanly for important commentary without ever freezing gameplay.
  */
 class EnglishCommentaryManager {
   private enabled = true;
@@ -75,24 +95,29 @@ class EnglishCommentaryManager {
   private muted = false;
   private manifestLoaded = false;
   private manifestLoading = false;
-  private aiUnavailable = false;
-  private nextAiRequestAt = 0;
-  private warmupTimer: number | null = null;
-  private warmupCursor = 0;
 
-  private clipMap = new Map<CommentaryEventType, string[]>([
-    ['six', ['/assets/aistudio/ai_denoise_audio_1128_1811_8f7c9653.mp3']],
-  ]);
+  private clipMap = new Map<CommentaryEventType, string[]>();
   private shuffleBags = new Map<CommentaryEventType, string[]>();
   private lastClipByEvent = new Map<CommentaryEventType, string>();
 
-  // Cached WAV Blob URLs keyed by `${event}:${variant}`
-  private aiBlobCache = new Map<string, string>();
-  private aiInFlight = new Map<string, Promise<string | null>>();
-  private lastAiVariantByEvent = new Map<CommentaryEventType, number>();
-
   private activeAudio: HTMLAudioElement | null = null;
-  private triggerSeq = 0;
+  private activeCleanup: ((reason: 'ended' | 'error' | 'timeout' | 'stopped') => void) | null = null;
+  private activeEvent: CommentaryEventType | null = null;
+  private activeIsImportant = false;
+  private activeStartedAt = 0;
+  private activeSafetyTimer: number | null = null;
+  private postCommentaryHoldUntil = 0;
+  private postCommentaryWasImportant = false;
+  private queuedEvent: CommentaryEventType | null = null;
+
+  constructor() {
+    (Object.keys(DEFAULT_ORIGINAL_CLIPS) as CommentaryEventType[]).forEach((evt) => {
+      const urls = DEFAULT_ORIGINAL_CLIPS[evt];
+      if (urls && urls.length > 0) {
+        this.clipMap.set(evt, [...urls]);
+      }
+    });
+  }
 
   public loadManifest(): void {
     if (this.manifestLoaded || this.manifestLoading || typeof fetch === 'undefined') return;
@@ -110,29 +135,31 @@ class EnglishCommentaryManager {
         }
       })
       .catch(() => {
-        // Manifest optional — fallback handles missing recordings cleanly
+        // Manifest optional — default original audio mappings remain active
       })
       .finally(() => {
         this.manifestLoaded = true;
         this.manifestLoading = false;
-        this.scheduleNextWarmup(2500);
       });
   }
 
   public registerClips(event: CommentaryEventType, urls: string[]): void {
     const clean = urls.filter((u) => typeof u === 'string' && u.trim().length > 0);
     if (clean.length === 0) return;
-    this.clipMap.set(event, clean);
+    const deduped = Array.from(new Set(clean));
+    this.clipMap.set(event, deduped);
     this.shuffleBags.delete(event);
+  }
+
+  public hasClipsFor(event: CommentaryEventType): boolean {
+    const list = this.clipMap.get(event);
+    return Boolean(list && list.length > 0);
   }
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!enabled) {
       this.stopActiveAudio();
-      this.clearWarmupTimer();
-    } else if (this.manifestLoaded && !this.aiUnavailable) {
-      this.scheduleNextWarmup(2000);
     }
   }
 
@@ -144,6 +171,9 @@ class EnglishCommentaryManager {
     this.volume = Math.min(1, Math.max(0, vol));
     if (this.activeAudio) {
       this.activeAudio.volume = this.muted ? 0 : this.volume;
+    }
+    if (this.volume <= 0.01) {
+      this.postCommentaryHoldUntil = 0;
     }
   }
 
@@ -157,16 +187,57 @@ class EnglishCommentaryManager {
       this.activeAudio.muted = muted;
       this.activeAudio.volume = muted ? 0 : this.volume;
     }
-  }
-
-  private clearWarmupTimer(): void {
-    if (this.warmupTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.warmupTimer);
-      this.warmupTimer = null;
+    if (muted) {
+      this.postCommentaryHoldUntil = 0;
     }
   }
 
-  private pickNextHumanClip(event: CommentaryEventType): string | null {
+  public getActiveEvent(): CommentaryEventType | null {
+    return this.activeAudio ? this.activeEvent : null;
+  }
+
+  public isPlaying(): boolean {
+    return this.activeAudio !== null;
+  }
+
+  /**
+   * True while an important commentary clip (Four, Six, Wicket, Appeal, Out, Not Out, etc.)
+   * is still playing or within its short post-commentary pause.
+   */
+  public isImportantCommentaryBlocking(): boolean {
+    if (!this.enabled || this.muted || this.volume <= 0.01) return false;
+    if (this.activeAudio !== null && this.activeIsImportant) {
+      return true;
+    }
+    if (this.postCommentaryWasImportant && nowMs() < this.postCommentaryHoldUntil) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * True while automatic next-delivery should wait for active commentary + realistic post-clip pause.
+   * Important events always wait for full `ended` completion; short events use a sensible timing cap
+   * so gameplay remains smooth and responsive.
+   */
+  public isDeliverySyncBlocked(): boolean {
+    if (!this.enabled || this.muted || this.volume <= 0.01) return false;
+    const t = nowMs();
+    if (this.activeAudio !== null) {
+      if (this.activeIsImportant) return true;
+      return t - this.activeStartedAt < SHORT_DELIVERY_SYNC_CAP_MS;
+    }
+    return t < this.postCommentaryHoldUntil;
+  }
+
+  private clearSafetyTimer(): void {
+    if (this.activeSafetyTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.activeSafetyTimer);
+      this.activeSafetyTimer = null;
+    }
+  }
+
+  private pickNextClip(event: CommentaryEventType): string | null {
     const all = this.clipMap.get(event);
     if (!all || all.length === 0) return null;
     if (all.length === 1) return all[0];
@@ -194,227 +265,159 @@ class EnglishCommentaryManager {
     return chosen;
   }
 
-  private getCachedAiUrl(event: CommentaryEventType): string | null {
-    const total = EVENT_VARIANT_COUNTS[event] || 1;
-    const prev = this.lastAiVariantByEvent.get(event) ?? -1;
-    const ready: number[] = [];
-    for (let i = 0; i < total; i++) {
-      if (this.aiBlobCache.has(`${event}:${i}`)) {
-        ready.push(i);
-      }
-    }
-    if (ready.length === 0) return null;
-
-    const nonRepeat = ready.filter((i) => i !== prev);
-    const pool = nonRepeat.length > 0 ? nonRepeat : ready;
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
-    this.lastAiVariantByEvent.set(event, chosen);
-    return this.aiBlobCache.get(`${event}:${chosen}`) ?? null;
-  }
-
-  private pickNextUncachedAiVariant(event: CommentaryEventType): number {
-    const total = EVENT_VARIANT_COUNTS[event] || 1;
-    for (let i = 0; i < total; i++) {
-      if (!this.aiBlobCache.has(`${event}:${i}`)) {
-        this.lastAiVariantByEvent.set(event, i);
-        return i;
-      }
-    }
-    return 0;
-  }
-
-  private async fetchAiAudioClip(
+  public trigger(
     event: CommentaryEventType,
-    variant: number,
-    ctx: CommentaryContext = {},
-  ): Promise<string | null> {
-    if (this.aiUnavailable || typeof fetch === 'undefined') return null;
-    const key = `${event}:${variant}`;
-    const existing = this.aiBlobCache.get(key);
-    if (existing) return existing;
-
-    const now = Date.now();
-    if (now < this.nextAiRequestAt) {
-      return null;
-    }
-
-    const pending = this.aiInFlight.get(key);
-    if (pending) return pending;
-
-    this.nextAiRequestAt = now + CLIENT_AI_PACE_MS;
-
-    const job = (async (): Promise<string | null> => {
-      try {
-        const res = await fetch('/api/commentary/audio', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            event,
-            variant,
-            strikerName: ctx.strikerName,
-            bowlerName: ctx.bowlerName,
-            shotType: ctx.shotType ?? undefined,
-            speedKmh: ctx.speedKmh,
-            dismissalDetail: ctx.dismissalDetail,
-          }),
-        });
-        if (res.status === 503) {
-          this.aiUnavailable = true;
-          this.clearWarmupTimer();
-          return null;
-        }
-        if (res.status === 429) {
-          const retryHeader = Number(res.headers.get('Retry-After'));
-          const backoffMs =
-            Number.isFinite(retryHeader) && retryHeader > 0
-              ? retryHeader * 1000 + 1000
-              : 60_000;
-          this.nextAiRequestAt = Math.max(this.nextAiRequestAt, Date.now() + backoffMs);
-          return null;
-        }
-        if (!res.ok) {
-          return null;
-        }
-        const blob = await res.blob();
-        if (!blob || blob.size === 0) return null;
-        const url = URL.createObjectURL(blob);
-        this.aiBlobCache.set(key, url);
-        return url;
-      } catch {
-        return null;
-      } finally {
-        this.aiInFlight.delete(key);
-      }
-    })();
-
-    this.aiInFlight.set(key, job);
-    return job;
-  }
-
-  private scheduleNextWarmup(delayMs: number): void {
-    this.clearWarmupTimer();
-    if (
-      typeof window === 'undefined' ||
-      !this.enabled ||
-      this.aiUnavailable ||
-      this.warmupCursor >= WARMUP_EVENT_ORDER.length * 2
-    ) {
-      return;
-    }
-
-    this.warmupTimer = window.setTimeout(() => {
-      this.warmupTimer = null;
-      void this.runSingleWarmupStep();
-    }, delayMs);
-  }
-
-  private async runSingleWarmupStep(): Promise<void> {
-    if (!this.enabled || this.aiUnavailable) return;
-
-    while (this.warmupCursor < WARMUP_EVENT_ORDER.length * 2) {
-      const pass = Math.floor(this.warmupCursor / WARMUP_EVENT_ORDER.length);
-      const evt = WARMUP_EVENT_ORDER[this.warmupCursor % WARMUP_EVENT_ORDER.length];
-      this.warmupCursor++;
-
-      const humanClips = this.clipMap.get(evt);
-      if (humanClips && humanClips.length > 0) continue;
-      const total = EVENT_VARIANT_COUNTS[evt] || 1;
-      if (pass >= total) continue;
-      if (this.aiBlobCache.has(`${evt}:${pass}`)) continue;
-
-      const waitMs = Math.max(0, this.nextAiRequestAt - Date.now());
-      if (waitMs > 0) {
-        this.warmupCursor--;
-        this.scheduleNextWarmup(waitMs + 400);
-        return;
-      }
-
-      await this.fetchAiAudioClip(evt, pass);
-      const nextDelay = Math.max(CLIENT_AI_PACE_MS, this.nextAiRequestAt - Date.now() + 400);
-      this.scheduleNextWarmup(nextDelay);
-      return;
-    }
-  }
-
-  public trigger(event: CommentaryEventType, ctx: CommentaryContext = {}): void {
-    if (!this.enabled) return;
+    _ctx: CommentaryContext = {},
+    options: { queueAfterImportant?: boolean } = {},
+  ): boolean {
+    if (!this.enabled) return false;
 
     if (!this.manifestLoaded && !this.manifestLoading) {
       this.loadManifest();
     }
 
-    const seq = ++this.triggerSeq;
     const canHear = !this.muted && this.volume > 0.01 && typeof Audio !== 'undefined';
-    if (!canHear) return;
+    if (!canHear) return false;
 
-    // Priority 1: Always try genuine human-recorded commentator audio files first
-    const humanClipUrl = this.pickNextHumanClip(event);
-    if (humanClipUrl) {
-      this.playAudioUrl(humanClipUrl);
-      return;
+    const clipUrl = this.pickNextClip(event);
+    if (!clipUrl) {
+      return false;
     }
 
-    // Priority 2: Server-side Gemini broadcast audio ONLY when real recordings are unavailable
-    if (this.aiUnavailable) return;
-
-    // Play immediately from local Blob cache if ready
-    const cachedUrl = this.getCachedAiUrl(event);
-    if (cachedUrl) {
-      this.playAudioUrl(cachedUrl);
-      return;
+    if (options.queueAfterImportant && this.activeAudio && this.activeIsImportant) {
+      this.queuedEvent = event;
+      return true;
     }
 
-    // Otherwise fetch cleanly if rate-limit window permits
-    if (Date.now() < this.nextAiRequestAt) {
-      return;
-    }
-
-    const variant = this.pickNextUncachedAiVariant(event);
-    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    void this.fetchAiAudioClip(event, variant, ctx).then((url) => {
-      if (!url || !this.enabled || this.muted || this.volume <= 0.01) return;
-      if (this.triggerSeq !== seq) return;
-      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
-      if (elapsedMs > 2800) return;
-      this.playAudioUrl(url);
-    });
+    this.queuedEvent = null;
+    this.playAudioUrl(clipUrl, event);
+    return true;
   }
 
-  private playAudioUrl(url: string): void {
-    this.stopActiveAudio();
+  private scheduleSafetyTimeout(ms: number, onTimeout: () => void): void {
+    this.clearSafetyTimer();
+    if (typeof window === 'undefined') return;
+    this.activeSafetyTimer = window.setTimeout(() => {
+      this.activeSafetyTimer = null;
+      onTimeout();
+    }, ms);
+  }
+
+  private playAudioUrl(url: string, event: CommentaryEventType): void {
+    this.stopActiveAudio({ preserveQueue: true });
+
     const audio = new Audio(url);
+    audio.preload = 'auto';
     audio.volume = this.muted ? 0 : this.volume;
     audio.muted = this.muted;
+
+    const isImportant = IMPORTANT_EVENTS.has(event);
     this.activeAudio = audio;
+    this.activeEvent = event;
+    this.activeIsImportant = isImportant;
+    this.activeStartedAt = nowMs();
+    this.postCommentaryHoldUntil = 0;
+    this.postCommentaryWasImportant = false;
     stadiumAudio.setCommentaryDucking(true);
 
-    const releaseDuck = () => {
+    let finalized = false;
+
+    const onEnded = () => finalize('ended');
+    const onError = () => finalize('error');
+    const onLoadedMetadata = () => {
+      if (finalized || this.activeAudio !== audio) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        const capMs = isImportant
+          ? Math.min(16_000, Math.ceil(audio.duration * 1000) + 1800)
+          : Math.min(7_000, Math.ceil(audio.duration * 1000) + 1200);
+        this.scheduleSafetyTimeout(capMs, () => finalize('timeout'));
+      }
+    };
+
+    const finalize = (reason: 'ended' | 'error' | 'timeout' | 'stopped') => {
+      if (finalized) return;
+      finalized = true;
+
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('error', onError);
+      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      this.clearSafetyTimer();
+
       if (this.activeAudio === audio) {
         this.activeAudio = null;
+        this.activeCleanup = null;
+        this.activeEvent = null;
+        this.activeIsImportant = false;
+        stadiumAudio.setCommentaryDucking(false);
+
+        if (reason === 'stopped') {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+          this.postCommentaryHoldUntil = 0;
+          this.postCommentaryWasImportant = false;
+          return;
+        }
+
+        if (reason === 'ended') {
+          const nextQueued = this.queuedEvent;
+          this.queuedEvent = null;
+          if (nextQueued && this.enabled && !this.muted && this.volume > 0.01) {
+            const nextClip = this.pickNextClip(nextQueued);
+            if (nextClip) {
+              this.playAudioUrl(nextClip, nextQueued);
+              return;
+            }
+          }
+          this.postCommentaryWasImportant = isImportant;
+          this.postCommentaryHoldUntil =
+            nowMs() + (isImportant ? IMPORTANT_PAUSE_AFTER_END_MS : SHORT_PAUSE_AFTER_END_MS);
+        } else {
+          // On load/play error or timeout, never freeze or block gameplay
+          this.queuedEvent = null;
+          this.postCommentaryHoldUntil = 0;
+          this.postCommentaryWasImportant = false;
+        }
       }
-      stadiumAudio.setCommentaryDucking(false);
     };
-    audio.addEventListener('ended', releaseDuck, { once: true });
-    audio.addEventListener('error', releaseDuck, { once: true });
-    audio.play().catch(releaseDuck);
+
+    this.activeCleanup = finalize;
+    audio.addEventListener('ended', onEnded, { once: true });
+    audio.addEventListener('error', onError, { once: true });
+    audio.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+
+    const initialCapMs = isImportant ? IMPORTANT_FALLBACK_TIMEOUT_MS : 6_200;
+    this.scheduleSafetyTimeout(initialCapMs, () => finalize('timeout'));
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => finalize('error'));
+    }
   }
 
-  public stopActiveAudio(): void {
-    if (this.activeAudio) {
-      this.activeAudio.pause();
-      this.activeAudio.src = '';
-      this.activeAudio = null;
+  public stopActiveAudio(options: { preserveQueue?: boolean } = {}): void {
+    if (!options.preserveQueue) {
+      this.queuedEvent = null;
     }
-    stadiumAudio.setCommentaryDucking(false);
+    this.postCommentaryHoldUntil = 0;
+    this.postCommentaryWasImportant = false;
+    if (this.activeCleanup) {
+      this.activeCleanup('stopped');
+    } else if (this.activeAudio) {
+      this.clearSafetyTimer();
+      this.activeAudio.pause();
+      this.activeAudio.removeAttribute('src');
+      this.activeAudio = null;
+      this.activeEvent = null;
+      this.activeIsImportant = false;
+      stadiumAudio.setCommentaryDucking(false);
+    } else {
+      stadiumAudio.setCommentaryDucking(false);
+    }
   }
 
   public dispose(): void {
-    this.clearWarmupTimer();
     this.stopActiveAudio();
-    this.aiBlobCache.forEach((url) => {
-      URL.revokeObjectURL(url);
-    });
-    this.aiBlobCache.clear();
   }
 }
 

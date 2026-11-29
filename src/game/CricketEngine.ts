@@ -627,6 +627,7 @@ export class CricketEngine {
   private inningsBreak = false;
   private matchConcluded = false;
   private autoNextBallTimer = -1;
+  private insideEdgeCommentaryPlayedForBall = false;
   private score: MatchScore = createInitialScore();
   private roster: MatchRosterState = createInitialRoster();
   private matchConfig: MatchConfig = { ...DEFAULT_MATCH_CONFIG };
@@ -1395,6 +1396,9 @@ export class CricketEngine {
       this.keys.clear();
       this.activePointers.clear();
       this.joystick = { x: 0, y: 0 };
+      if (prevPhase === 'playing') {
+        englishCommentary.stopActiveAudio();
+      }
     }
 
     stadiumAudio.setGroundAmbienceActive(nextPhase === 'playing' || nextPhase === 'toss');
@@ -1958,8 +1962,10 @@ export class CricketEngine {
   }
 
   public triggerBowl(): void {
-    this.autoNextBallTimer = -1;
     if (this.bowlingState === 'runup' || this.bowlingState === 'delivery') {
+      return;
+    }
+    if (this.isReplaying || this.viewMode === 'third') {
       return;
     }
     if (this.phase === 'playing' && (this.decisionPending || this.inningsBreak)) {
@@ -1967,6 +1973,17 @@ export class CricketEngine {
     }
     if (this.matchConcluded) {
       return;
+    }
+    if (this.phase === 'playing' && englishCommentary.isImportantCommentaryBlocking()) {
+      if (this.autoNextBallTimer <= 0) {
+        this.autoNextBallTimer = 0.25;
+      }
+      this.pushHudNow();
+      return;
+    }
+    this.autoNextBallTimer = -1;
+    if (this.phase === 'playing' && englishCommentary.isPlaying()) {
+      englishCommentary.stopActiveAudio();
     }
     if (
       this.matchConfig.mode === 'practice' &&
@@ -2081,6 +2098,11 @@ export class CricketEngine {
     };
     if (nextBalls > 0 && nextBalls % 6 === 0) {
       this.refreshFieldPlacements(this.deliveryPhase === 'idle' || this.deliveryPhase === 'delivery_complete');
+      if (this.phase === 'playing' && nextBalls < this.score.totalOvers * 6) {
+        englishCommentary.trigger('over_complete', this.getCommentaryContext(), {
+          queueAfterImportant: true,
+        });
+      }
     }
     this.giantScreenDirty = true;
   }
@@ -2304,6 +2326,11 @@ export class CricketEngine {
     };
     if (countsAsBall && nextBalls > 0 && nextBalls % 6 === 0) {
       this.refreshFieldPlacements(this.deliveryPhase === 'idle' || this.deliveryPhase === 'delivery_complete');
+      if (this.phase === 'playing' && nextBalls < this.score.totalOvers * 6) {
+        englishCommentary.trigger('over_complete', this.getCommentaryContext(), {
+          queueAfterImportant: true,
+        });
+      }
     }
     this.giantScreenDirty = true;
   }
@@ -2586,7 +2613,12 @@ export class CricketEngine {
     this.lastOutcome = 'DOT BALL (0)';
     if (this.phase === 'playing') {
       stadiumAudio.playPlayerReaction('dot_pressure');
-      englishCommentary.trigger('dot', this.getCommentaryContext());
+      if (tel.edgeSide === 'inside' && !tel.hitStump && !this.insideEdgeCommentaryPlayedForBall) {
+        this.insideEdgeCommentaryPlayedForBall = true;
+        englishCommentary.trigger('inside_edge', this.getCommentaryContext());
+      } else if (!this.insideEdgeCommentaryPlayedForBall) {
+        englishCommentary.trigger('dot', this.getCommentaryContext());
+      }
     }
     this.checkInningsOrMatchCompletion();
     if (!this.inningsBreak && !this.matchConcluded && this.phase === 'playing') {
@@ -2915,7 +2947,19 @@ export class CricketEngine {
       if (decision === 'OUT' || decision === 'RETIRED_OUT') {
         stadiumAudio.playDecisionOut();
         stadiumAudio.playPlayerReaction('celebrate');
-        englishCommentary.trigger('wicket', ctx);
+        if (tel.stumpedByKeeper) {
+          englishCommentary.trigger('stumping', ctx);
+        } else if (tel.batEdgedBehind && tel.caughtByKeeper) {
+          englishCommentary.trigger('caught_behind', ctx);
+        } else if (tel.caughtInField) {
+          englishCommentary.trigger('catch', ctx);
+        } else if (tel.runOutAttempted) {
+          englishCommentary.trigger('run_out', ctx);
+        } else if (tel.hitPad && !tel.hitStump) {
+          englishCommentary.trigger('lbw', ctx);
+        } else {
+          englishCommentary.trigger('wicket', ctx);
+        }
       } else if (decision === 'FOUR' || decision === 'SIX') {
         stadiumAudio.playDecisionBoundary(decision);
         if (decision === 'SIX') {
@@ -2930,11 +2974,15 @@ export class CricketEngine {
         stadiumAudio.playDecisionSignal();
         if (decision === 'NOT_OUT') {
           stadiumAudio.playCrowdApplause('light');
+          const activeEvt = englishCommentary.getActiveEvent();
+          if (activeEvt === 'appeal' || activeEvt === 'lbw_appeal') {
+            englishCommentary.stopActiveAudio();
+          }
           englishCommentary.trigger('not_out', ctx);
         } else if (decision === 'WIDE') {
           englishCommentary.trigger('wide', ctx);
         } else if (decision === 'NO_BALL') {
-          englishCommentary.trigger('no_ball', ctx);
+          englishCommentary.trigger('no_ball', ctx, { queueAfterImportant: true });
         } else if (decision === 'BYE') {
           englishCommentary.trigger('bye', ctx);
         } else if (decision === 'LEG_BYE') {
@@ -4130,6 +4178,17 @@ export class CricketEngine {
     this.bowler.root.position.set(-0.34, 0.015, 21.5);
     this.bowler.root.rotation.y = Math.PI - 0.032;
     this.ballPhysics.active = false;
+    if (
+      this.phase === 'playing' &&
+      this.viewMode === 'first' &&
+      !this.decisionPending &&
+      !this.inningsBreak &&
+      !this.matchConcluded &&
+      this.decisionScoredForBall &&
+      this.autoNextBallTimer <= 0
+    ) {
+      this.autoNextBallTimer = 0.65;
+    }
     this.pushHudNow();
   }
 
@@ -4394,6 +4453,7 @@ export class CricketEngine {
     this.currentTurnShortTarget = null;
     this.shortRunReplayMarked = false;
     this.sixCommentaryPlayedForBall = false;
+    this.insideEdgeCommentaryPlayedForBall = false;
     this.umpireTvSignalTimer = 0;
     this.lastOutcome = 'READY';
     this.giantScreenMode = 'live';
@@ -4417,6 +4477,7 @@ export class CricketEngine {
     this.challengedThisBall = false;
     this.drsChallengeActive = false;
     this.sixCommentaryPlayedForBall = false;
+    this.insideEdgeCommentaryPlayedForBall = false;
     this.bowlingState = 'runup';
     this.deliveryPhase = 'bowling';
     this.actionTimer = 0;
@@ -5198,7 +5259,10 @@ export class CricketEngine {
     if (this.phase === 'playing') {
       stadiumAudio.playAppealShout();
       stadiumAudio.playPlayerReaction('appeal');
-      englishCommentary.trigger('appeal', this.getCommentaryContext());
+      englishCommentary.trigger(
+        appeal === 'LBW' ? 'lbw_appeal' : 'appeal',
+        this.getCommentaryContext(),
+      );
     }
   }
 
@@ -5649,6 +5713,16 @@ export class CricketEngine {
           this.lastOutcome = 'WIDE';
         } else if (tel.bowlerOverstepped) {
           this.lastOutcome = 'NO BALL';
+        } else if (
+          audible &&
+          tel.batEdgedBehind &&
+          tel.edgeSide === 'inside' &&
+          !tel.hitStump &&
+          !this.insideEdgeCommentaryPlayedForBall
+        ) {
+          this.insideEdgeCommentaryPlayedForBall = true;
+          this.lastOutcome = 'INSIDE EDGE!';
+          englishCommentary.trigger('inside_edge', this.getCommentaryContext());
         } else if (this.lastOutcome === 'IN FLIGHT') {
           this.lastOutcome = 'DOT BALL (0)';
         }
@@ -6025,11 +6099,15 @@ export class CricketEngine {
         this.bowlingState === 'idle' &&
         this.autoNextBallTimer > 0
       ) {
-        this.autoNextBallTimer -= rawDt;
-        if (this.autoNextBallTimer <= 0) {
-          this.autoNextBallTimer = -1;
-          this.triggerBowl();
-          return;
+        if (englishCommentary.isDeliverySyncBlocked()) {
+          this.autoNextBallTimer = Math.max(this.autoNextBallTimer - rawDt, 0.08);
+        } else {
+          this.autoNextBallTimer -= rawDt;
+          if (this.autoNextBallTimer <= 0) {
+            this.autoNextBallTimer = -1;
+            this.triggerBowl();
+            return;
+          }
         }
       }
       this.updateFieldersAI(simDt);
