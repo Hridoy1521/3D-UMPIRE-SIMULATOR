@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">MH Umpire Simulator</string>
+    <string name="title_activity_main">MH Umpire Simulator</string>
+    <string name="package_name">com.mh.umpiresimulator</string>
+    <string name="custom_url_scheme">com.mh.umpiresimulator</string>
+</resources>
